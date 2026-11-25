@@ -1,0 +1,40 @@
+# --- секреты и локальная конфигурация ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+credentials*
+
+# --- зависимости и сборка (проекту не нужны, но пусть не попадут случайно) ---
+node_modules/
+dist/
+build/
+.cache/
+
+# --- служебные файлы ОС ---
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+._*
+
+# --- редакторы и IDE ---
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# --- логи и временные файлы ---
+*.log
+npm-debug.log*
+*.tmp
+*.bak
+*.orig
+
+# --- локальные артефакты агента ---
+.opencode/

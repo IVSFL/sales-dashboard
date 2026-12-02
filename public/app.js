@@ -1,7 +1,12 @@
 (function () {
   "use strict";
 
-  var PREVIEW = new URLSearchParams(location.search).get("preview") === "1";
+  // ?preview=1 — demo data, ?preview=wide — the same data across a long funnel, which is
+  // the shape a real portal with a custom pipeline can produce and the one a donut cannot
+  // carry. Both are offline modes and never reach the portal.
+  var PREVIEW_MODE = new URLSearchParams(location.search).get("preview");
+  var PREVIEW = PREVIEW_MODE === "1" || PREVIEW_MODE === "wide";
+  var PREVIEW_WIDE = PREVIEW_MODE === "wide";
   var THEME_KEY = "sales-dashboard-theme";
   var PREVIEW_USER = "12";
 
@@ -294,14 +299,6 @@
       (badge ? '<div class="kpi-wide">' + badge + "</div>" : "");
   }
 
-  var OPEN_COLORS = ["#8195a6", "#6f8496", "#95a2ae", "#5f7486", "#8a9aa8", "#74889a", "#a0abb5", "#687c8e"];
-
-  function stageColor(semantics, index) {
-    if (semantics === "S") return "var(--won)";
-    if (semantics === "F") return "var(--lost)";
-    return OPEN_COLORS[index % OPEN_COLORS.length];
-  }
-
   function svgDonut(rows, values, colors, centerLabel, centerValue) {
     var size = 220;
     var radius = 84;
@@ -343,36 +340,148 @@
       return;
     }
 
-    var totalSum = stages.reduce(function (sum, stage) { return sum + stage.sum; }, 0);
-    var useCount = totalSum <= 0;
-    var colors = stages.map(function (stage, index) { return stageColor(stage.semantics, index); });
-    var values = stages.map(function (stage) { return useCount ? stage.count : stage.sum; });
-    var centerLabel = useCount ? "Всего сделок" : "Всего";
-    var centerValue = useCount ? String(stages.reduce(function (s, stage) { return s + stage.count; }, 0)) : money(totalSum);
+    var model = null;
+    if (typeof window.SalesChartData === "object" && window.SalesChartData) {
+      model = window.SalesChartData.prepareChartModel(stages);
+    }
+    if (!model || !model.values.length) {
+      container.innerHTML = '<div class="empty">Диаграмма недоступна: сводка по стадиям не собрана.</div>';
+      note.textContent = "";
+      return;
+    }
 
-    var legend = stages.map(function (stage, index) {
+    var centerLabel = model.measure === "sum" ? "Всего" : "Всего сделок";
+    var centerValue = model.measure === "sum" ? money(model.total) : String(model.total);
+
+    // The list stays complete even when the picture folds the tail into «Прочие», so no
+    // stage of an arbitrary funnel is ever lost from the screen.
+    var legend = model.rows.map(function (row) {
       return "<li>" +
-        '<span class="donut-dot" style="background:' + colors[index] + '"></span>' +
+        '<span class="donut-dot" style="background:' + esc(row.color) + '"></span>' +
         "<span>" +
-          '<span class="donut-name">' + esc(stage.name) + "</span>" +
-          '<span class="donut-meta">' + esc(money(stage.sum)) + " · " + stage.count + " " +
-            plural(stage.count, "сделка", "сделки", "сделок") + "</span>" +
+          '<span class="donut-name">' + esc(row.name) + "</span>" +
+          '<span class="donut-meta">' + esc(money(row.sum)) + " · " + row.count + " " +
+            plural(row.count, "сделка", "сделки", "сделок") + "</span>" +
         "</span>" +
       "</li>";
     }).join("");
 
-    container.innerHTML = '<div class="donut">' +
-      svgDonut(stages, values, colors, centerLabel, centerValue) +
+    var chart = typeof window.Chart === "function";
+    var picture = svgDonut(model.rows, model.values, model.colors, centerLabel, centerValue);
+    if (chart) {
+      picture = model.type === "bar"
+        ? '<div class="donut-canvas chart-bars" style="height:' +
+            Math.min(520, Math.max(200, model.values.length * 30)) + 'px">' +
+            '<canvas id="stage-chart" role="img" aria-label="Сводка по стадиям"></canvas></div>'
+        : '<div class="donut-canvas">' +
+            '<canvas id="stage-chart" role="img" aria-label="Сводка по стадиям"></canvas>' +
+            '<div class="donut-center"><span class="donut-center-label">' + esc(centerLabel) + "</span>" +
+            '<span class="donut-center-value">' + esc(centerValue) + "</span></div></div>";
+    }
+
+    container.innerHTML = '<div class="donut' + (model.type === "bar" ? " donut-bars" : "") + '">' + picture +
       '<ul class="donut-legend">' + legend + "</ul>" +
     "</div>";
 
+    if (chart) mountStageChart(model, centerLabel, centerValue);
+
     var totalCount = stages.reduce(function (s, stage) { return s + stage.count; }, 0);
     var pieces = ["всего " + totalCount + " " + plural(totalCount, "сделка", "сделки", "сделок")];
+    if (model.type === "bar" && model.rows.length > model.shown) {
+      pieces.push("на диаграмме " + model.shown + " крупнейших стадий, ещё " +
+        (model.rows.length - model.shown) + " — в «Прочих»");
+    }
+    if (model.dropped) {
+      pieces.push(model.dropped + " " + plural(model.dropped, "стадия", "стадии", "стадий") +
+        " без данных не показаны");
+    }
+    if (model.negative) {
+      pieces.push("стадий с отрицательной суммой (" + model.negative + ") из диаграммы исключены");
+    }
     if (metrics.kpi.state === "partial") {
       pieces.push("неполные данные: обработано " +
         (metrics.meta && metrics.meta.recordsProcessed != null ? metrics.meta.recordsProcessed : "неизвестно") + " записей");
     }
     note.textContent = pieces.join(" · ");
+  }
+
+  var stageChart = null;
+
+  function cssColor(name, fallback) {
+    try {
+      var value = getComputedStyle(document.documentElement).getPropertyValue(name);
+      return (value || "").trim() || fallback;
+    } catch (error) {
+      return fallback;
+    }
+  }
+
+  function chartTooltip(model, context) {
+    var raw = typeof context.parsed === "number" ? context.parsed : context.parsed.x;
+    var share = model.total > 0 ? Math.round((raw / model.total) * 100) : 0;
+    var value = model.measure === "sum"
+      ? money(raw)
+      : raw + " " + plural(raw, "сделка", "сделки", "сделок");
+    return " " + value + " · " + share + "%";
+  }
+
+  // Chart.js draws the picture; if the library or a single draw call is unavailable, the
+  // hand-made donut takes its place, so a canvas failure never leaves an empty block.
+  function mountStageChart(model, centerLabel, centerValue) {
+    var canvas = document.getElementById("stage-chart");
+    if (!canvas || typeof window.Chart !== "function") return;
+    if (stageChart) {
+      try { stageChart.destroy(); } catch (error) { /* already torn down with the block */ }
+      stageChart = null;
+    }
+
+    var dataset = {
+      data: model.values,
+      backgroundColor: model.colors,
+      borderColor: cssColor("--bg", "#f2f0eb"),
+      borderWidth: 2,
+      hoverOffset: 4
+    };
+    var options = {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: { duration: 250 },
+      plugins: {
+        legend: { display: false },
+        tooltip: { callbacks: { label: function (context) { return chartTooltip(model, context); } } }
+      }
+    };
+
+    if (model.type === "bar") {
+      dataset.borderWidth = 0;
+      dataset.borderRadius = 4;
+      dataset.maxBarThickness = 22;
+      options.indexAxis = "y";
+      options.scales = {
+        x: { display: false, grid: { display: false }, border: { display: false } },
+        y: {
+          grid: { display: false },
+          border: { display: false },
+          ticks: { color: cssColor("--ink-soft", "#4c4a45"), font: { size: 12 }, autoSkip: false }
+        }
+      };
+    } else {
+      options.cutout = "64%";
+    }
+
+    try {
+      stageChart = new window.Chart(canvas, {
+        type: model.type === "bar" ? "bar" : "doughnut",
+        data: { labels: model.labels, datasets: [dataset] },
+        options: options
+      });
+    } catch (error) {
+      stageChart = null;
+      if (canvas.parentElement) {
+        canvas.parentElement.outerHTML =
+          svgDonut(model.rows, model.values, model.colors, centerLabel, centerValue);
+      }
+    }
   }
 
   function portalBase() {
@@ -715,6 +824,16 @@
       { statusId: "WON", name: "Сделка выиграна", semantics: "S", sort: 40 },
       { statusId: "LOSE", name: "Сделка проиграна", semantics: "F", sort: 50 }
     ];
+    if (PREVIEW_WIDE) {
+      for (var step = 1; step <= 12; step += 1) {
+        base.push({
+          statusId: "STEP" + step,
+          name: "Этап согласования " + step,
+          semantics: "P",
+          sort: 60 + step * 10
+        });
+      }
+    }
     if (categoryId === "0") return base;
     return base.map(function (stage) {
       return Object.assign({}, stage, { statusId: "C" + categoryId + ":" + stage.statusId });
@@ -725,7 +844,10 @@
     var statuses = previewStatuses(categoryId);
     var deals = [];
     var today = new Date();
-    for (var i = 0; i < 30; i += 1) {
+    // Wide mode has to fill every one of the long funnel's stages for the manager whose
+    // dashboard is shown, otherwise the picture would still hold a dozen slices.
+    var total = PREVIEW_WIDE ? Math.max(96, statuses.length * 6) : 30;
+    for (var i = 0; i < total; i += 1) {
       var stage = statuses[(i * 3 + 1) % statuses.length];
       var created = new Date(today.getTime() - i * 2.3 * 24 * 3600 * 1000);
       deals.push({
@@ -734,8 +856,12 @@
         amount: 48000 + ((i * 7919) % 24) * 23500,
         currency: "RUB",
         stageId: stage.statusId,
-        assignedById: String([12, 27, 41, 58][i % 4]),
-        assignedName: ["Анна Ковалёва", "Дмитрий Соколов", "Мария Лебедева", "Игорь Панов"][i % 4],
+        assignedById: String(PREVIEW_WIDE
+          ? 12
+          : [12, 27, 41, 58][i % 4]),
+        assignedName: PREVIEW_WIDE
+          ? "Анна Ковалёва"
+          : ["Анна Ковалёва", "Дмитрий Соколов", "Мария Лебедева", "Игорь Панов"][i % 4],
         createdAt: created.toISOString()
       });
     }

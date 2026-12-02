@@ -68,7 +68,7 @@ function makePortal(options = {}) {
   };
 }
 
-async function startApp({ portal, publicDir }) {
+async function startApp({ portal, publicDir, log }) {
   const session = createSessionResolver({ portal });
   const handler = createRequestHandler({
     portal,
@@ -80,6 +80,7 @@ async function startApp({ portal, publicDir }) {
       keySource: "environment",
       baseUrlPresent: true,
       publicDir,
+      log,
     },
   });
   const server = http.createServer(handler);
@@ -238,8 +239,51 @@ test("static files never leave the public directory", async () => {
     assert.equal(index.status, 200);
     assert.match(await index.text(), /<title>ok<\/title>/);
 
-    const traversal = await fetch(`${base}/..%2F..%2Fpackage.json`);
-    assert.notEqual(traversal.status, 200);
+  const traversal = await fetch(`${base}/..%2F..%2Fpackage.json`);
+  assert.notEqual(traversal.status, 200);
+  } finally {
+    server.close();
+  }
+});
+
+// The embedded context lives only in the frame URL, so the server must record it.
+test("the embedded context is written to the server log", async () => {
+  const publicDir = await mkdtemp(path.join(tmpdir(), "sales-dashboard-placement-"));
+  await writeFile(path.join(publicDir, "index.html"), "<!doctype html><title>ok</title>");
+  const lines = [];
+  const { server, base } = await startApp({
+    portal: makePortal(),
+    publicDir,
+    log: (line) => lines.push(line),
+  });
+  try {
+    const context = encodeURIComponent(JSON.stringify({ ID: 42 }));
+    const res = await fetch(`${base}/?placement=CRM_DEAL_DETAIL_TAB&placement_options=${context}`);
+    assert.equal(res.status, 200);
+    const text = lines.join("\n");
+    assert.match(text, /\[placement\] \/ placement=CRM_DEAL_DETAIL_TAB options=\{"ID":42\}/);
+
+    lines.length = 0;
+    await fetch(`${base}/`);
+    assert.equal(lines.join("\n"), "");
+  } finally {
+    server.close();
+  }
+});
+
+// A visitor identified by the injected Gateway id must reach the data, not the gate.
+test("the injected Gateway id opens the dashboard without /me", async () => {
+  const portal = makePortal();
+  const publicDir = await mkdtemp(path.join(tmpdir(), "sales-dashboard-gateway-"));
+  await writeFile(path.join(publicDir, "index.html"), "<!doctype html><title>ok</title>");
+  const { server, base } = await startApp({ portal, publicDir, log: () => {} });
+  try {
+    const res = await fetch(`${base}/api/session`, { headers: { "x-vibe-user-id": "946" } });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.data.userId, "946");
+    assert.equal(body.data.source, "gateway");
+    assert.equal(portal.calls.filter((call) => call.pathname === "/me").length, 0);
   } finally {
     server.close();
   }

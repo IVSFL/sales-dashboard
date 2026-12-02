@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Дашборд воронки продаж</title>
 <link rel="icon" href="/_gw/icon">
+<script src="./vendor/chart.umd.min.js" defer></script>
+<script src="./chart-data.js" defer></script>
 <script src="./app.js" defer></script>
 <style>
   :root {
@@ -199,8 +201,14 @@
 
   .dash-split { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 20px; }
   .donut { display: grid; grid-template-columns: minmax(0, 220px) minmax(0, 1fr); gap: 22px; align-items: center; }
-  .donut-canvas { position: relative; width: 100%; aspect-ratio: 1; max-width: 220px; }
+  /* A height is spelled out rather than derived from aspect-ratio: a canvas has its own
+     intrinsic 300px, and Chart.js sizes itself to the parent, so the box would grow to it. */
+  .donut-canvas { position: relative; width: 100%; aspect-ratio: 1; max-width: 220px; height: 220px; }
   .donut-canvas svg { width: 100%; height: 100%; display: block; }
+  .donut-canvas canvas { display: block; }
+  /* Horizontal bars need the whole column for their labels, so the grid collapses to one. */
+  .donut.donut-bars { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .donut-bars .chart-bars { max-width: none; aspect-ratio: auto; }
   .donut-center {
     position: absolute; inset: 0; display: flex; flex-direction: column;
     align-items: center; justify-content: center; text-align: center; pointer-events: none;

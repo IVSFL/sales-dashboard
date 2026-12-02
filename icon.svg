@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Дашборд воронки продаж">
+  <rect width="64" height="64" rx="14" fill="#f2f0eb"/>
+  <circle cx="32" cy="32" r="17" fill="none" stroke="#dcd7cd" stroke-width="8"/>
+  <circle cx="32" cy="32" r="17" fill="none" stroke="#4f6b63" stroke-width="8"
+          stroke-dasharray="66 41" stroke-linecap="butt" transform="rotate(-90 32 32)"/>
+  <circle cx="32" cy="32" r="17" fill="none" stroke="#a8837f" stroke-width="8"
+          stroke-dasharray="22 85" stroke-dashoffset="-66" transform="rotate(-90 32 32)"/>
+  <circle cx="32" cy="32" r="7" fill="#f2f0eb"/>
+</svg>

@@ -46,6 +46,12 @@ const PORTAL_DOMAIN = process.env.BITRIX_PORTAL_DOMAIN || "";
 const PORTAL_TIMEOUT_MS = Number(process.env.PORTAL_TIMEOUT_MS) || 180_000;
 const APP_VERSION = "2.0.0";
 
+// Behind the published gateway the platform signs every visitor and strips client
+// X-Vibe-*, so a numeric X-Vibe-User-Id arriving with the gateway's own markers is the
+// employee. Locally no such tunnel exists and a caller can type any header, so the switch
+// is on only when the deployment environment says so — never guessed from the request.
+const TRUST_GATEWAY_IDENTITY = process.env.TRUST_GATEWAY_IDENTITY === "1";
+
 console.log(
   KEY
     ? `portal key loaded from ${KEY_FROM_ENVIRONMENT ? "the environment" : ENV_FILE}`
@@ -58,7 +64,14 @@ const portal = createPortal({
   key: KEY,
   timeoutMs: PORTAL_TIMEOUT_MS,
 });
-const session = createSessionResolver({ portal });
+const session = createSessionResolver({ portal, trustedProxy: TRUST_GATEWAY_IDENTITY });
+
+// The first line of any "who did the app answer to" report: which gate this process runs.
+console.log(
+  TRUST_GATEWAY_IDENTITY
+    ? "identity: visitor bearer confirmed by /me, or the gateway-signed id of a proxied request"
+    : "identity: visitor bearer confirmed by /me only (an injected id is a display hint)",
+);
 
 const handler = createRequestHandler({
   portal,

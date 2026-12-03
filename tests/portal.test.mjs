@@ -43,3 +43,24 @@ test("the visitor bearer travels as Authorization, the app key as X-Api-Key", as
   assert.equal(headers.Authorization, "Bearer vibe_session_abc");
   assert.equal(headers["X-Api-Key"], "vibe_api_test");
 });
+
+// The gateway-signed visitor has no visitor bearer to carry, so those reads are made by
+// the application key alone. That is a deliberate exception, spelled out by keyOnly: a
+// forgotten bearer is still a programming error, and no read gets out silently.
+test("keyOnly reaches the network with the app key alone and no Authorization", async () => {
+  const recorder = net();
+  const portal = makePortal(recorder.impl);
+  await portal.call("/deals/search", { method: "POST", keyOnly: true, body: { filter: {} } });
+  assert.equal(recorder.calls.length, 1);
+  const headers = recorder.calls[0].options.headers;
+  assert.equal(headers["X-Api-Key"], "vibe_api_test");
+  assert.equal("Authorization" in headers, false);
+});
+
+test("a bearer wins over keyOnly: a confirmed session always travels", async () => {
+  const recorder = net();
+  const portal = makePortal(recorder.impl);
+  await portal.call("/me", { keyOnly: true, bearer: "vibe_session_abc" });
+  assert.equal(recorder.calls.length, 1);
+  assert.equal(recorder.calls[0].options.headers.Authorization, "Bearer vibe_session_abc");
+});

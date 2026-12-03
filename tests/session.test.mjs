@@ -197,3 +197,131 @@ test("the unresolved identity log names headers but never their values", async (
   assert.match(text, /headers: cookie, accept/);
   assert.doesNotMatch(text, /SECRET-COOKIE-VALUE/);
 });
+
+// The published server is reachable only through the platform gateway, which strips any
+// client-supplied X-Vibe-* and injects its own. The production log proved the case: the
+// gateway signed the visitor (X-Vibe-User-Id arrived) but carried no visitor Bearer. When
+// the operator turns the switch on, that gateway-signed id is the confirmed employee.
+// Off by default: without the switch no header authorises anything (the probes above).
+const GATEWAY_MARKERS = { "x-real-ip": "203.0.113.7", "x-forwarded-proto": "https" };
+
+test("a gateway-signed id is accepted only when the resolver trusts the proxy", async () => {
+  const portal = fakePortal(() => ({ data: {} }));
+  const { log, lines } = fakeLog();
+  const resolver = createSessionResolver({ portal, trustedProxy: true, log });
+  const session = await resolver.resolve({
+    "x-vibe-user-id": "946",
+    "x-vibe-user-name-encoded": "%D0%98%D0%B2%D0%B0%D0%BD",
+    ...GATEWAY_MARKERS,
+  });
+  assert.equal(session.userId, "946");
+  assert.equal(session.name, "Иван");
+  assert.equal(session.source, "gateway");
+  assert.match(session.fingerprint, /^[0-9a-f]{16}$/);
+  assert.equal(portal.calls.length, 0, "a gateway identity needs no /me round trip");
+  assert.match(lines.join("\n"), /gateway_identity accepted userId=946/);
+});
+
+test("without the trusted-proxy switch the injected id still carries no authority", async () => {
+  const portal = fakePortal(() => ({ data: {} }));
+  const resolver = createSessionResolver({ portal });
+  await assert.rejects(
+    () => resolver.resolve({ "x-vibe-user-id": "946", ...GATEWAY_MARKERS }),
+    (error) => error.kind === "session_missing" && error.status === 401,
+  );
+  assert.equal(portal.calls.length, 0);
+});
+
+test("a gateway id without the gateway markers is not trusted", async () => {
+  const portal = fakePortal(() => ({ data: {} }));
+  const resolver = createSessionResolver({ portal, trustedProxy: true });
+  await assert.rejects(
+    () => resolver.resolve({ "x-vibe-user-id": "946" }),
+    (error) => error.kind === "session_missing",
+  );
+  assert.equal(portal.calls.length, 0);
+});
+
+test("the gateway path ignores an id that is not a portal id", async () => {
+  const portal = fakePortal(() => ({ data: {} }));
+  const resolver = createSessionResolver({ portal, trustedProxy: true });
+  await assert.rejects(
+    () => resolver.resolve({ "x-vibe-user-id": "net_123", ...GATEWAY_MARKERS }),
+    (error) => error.kind === "session_missing",
+  );
+});
+
+test("a confirmed /me wins over the gateway id on the same request", async () => {
+  const portal = fakePortal(() => ({
+    data: { currentUser: { bitrixUserId: "946", name: "Иван" } },
+  }));
+  const resolver = createSessionResolver({ portal, trustedProxy: true });
+  const session = await resolver.resolve({
+    "x-vibe-authorization": "Bearer vibe_session_strong",
+    "x-vibe-user-id": "17",
+    ...GATEWAY_MARKERS,
+  });
+  assert.equal(session.userId, "946");
+  assert.equal(session.source, "me");
+});
+
+test("a refusing /me never falls back to the gateway id, even on a trusted proxy", async () => {
+  const portal = fakePortal(() => {
+    throw Object.assign(new Error("portal down"), { kind: "denied", status: 403 });
+  });
+  const resolver = createSessionResolver({ portal, trustedProxy: true });
+  await assert.rejects(
+    () =>
+      resolver.resolve({
+        "x-vibe-authorization": "Bearer vibe_session_down",
+        "x-vibe-user-id": "23",
+        ...GATEWAY_MARKERS,
+      }),
+    (error) => error.kind === "denied" && error.status === 403,
+  );
+});
+
+test("the gateway audit line is written when the identity is taken, not from cache", async () => {
+  const portal = fakePortal(() => ({ data: {} }));
+  const { log, lines } = fakeLog();
+  const resolver = createSessionResolver({ portal, trustedProxy: true, log });
+  const headers = { "x-vibe-user-id": "946", ...GATEWAY_MARKERS };
+  await resolver.resolve(headers);
+  await resolver.resolve(headers);
+  assert.equal(lines.filter((line) => line.includes("gateway_identity accepted")).length, 1);
+});
+
+test("the 401 log names the x-vibe headers that were present, never their values", async () => {
+  const portal = fakePortal(() => ({ data: {} }));
+  const { log, lines } = fakeLog();
+  const resolver = createSessionResolver({ portal, log });
+  await assert.rejects(
+    () =>
+      resolver.resolve({
+        "x-vibe-user-id": "SECRET-946",
+        "x-vibe-user-role": "SECRET-ROLE",
+        cookie: "SECRET-COOKIE-VALUE",
+      }),
+    (error) => error.kind === "session_missing",
+  );
+  const text = lines.join("\n");
+  assert.match(text, /user-id=present/);
+  assert.match(text, /role=present/);
+  assert.match(text, /authorization=absent/);
+  assert.doesNotMatch(text, /SECRET-946|SECRET-ROLE|SECRET-COOKIE-VALUE/);
+});
+
+test("a refused /me logs the reason kind, never the token", async () => {
+  const portal = fakePortal(() => {
+    throw Object.assign(new Error("nope"), { kind: "denied", status: 403 });
+  });
+  const { log, lines } = fakeLog();
+  const resolver = createSessionResolver({ portal, log });
+  await assert.rejects(
+    () => resolver.resolve({ "x-vibe-authorization": "Bearer SECRET-TOKEN-VALUE" }),
+    (error) => error.kind === "denied",
+  );
+  const text = lines.join("\n");
+  assert.match(text, /me_failed \(denied\)/);
+  assert.doesNotMatch(text, /SECRET-TOKEN-VALUE/);
+});

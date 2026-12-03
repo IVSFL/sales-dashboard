@@ -68,8 +68,8 @@ function makePortal(options = {}) {
   };
 }
 
-async function startApp({ portal, publicDir, log }) {
-  const session = createSessionResolver({ portal });
+async function startApp({ portal, publicDir, log, trustedProxy = false }) {
+  const session = createSessionResolver({ portal, trustedProxy });
   const handler = createRequestHandler({
     portal,
     session,
@@ -344,6 +344,84 @@ test("two sessions of one employee do not share a cached build", async () => {
     }
     const aggregates = portal.calls.filter((call) => call.pathname === "/deals/aggregate");
     assert.equal(aggregates.length, 2, "each confirmed session builds its own snapshot");
+  } finally {
+    server.close();
+  }
+});
+
+// The published server sits behind the platform gateway, which signs the visitor and
+// strips any client X-Vibe-*. With the trusted-proxy switch on, that signed id is the
+// employee, and the CRM reads go out by the application key — the shape the production
+// log proved the gateway actually delivers (a signed id, no visitor bearer).
+const GATEWAY_HEADERS = {
+  "x-vibe-user-id": "946",
+  "x-vibe-user-name-encoded": "%D0%98%D0%B2%D0%B0%D0%BD%20%D0%9F%D0%B5%D1%82%D1%80%D0%BE%D0%B2",
+  "x-real-ip": "203.0.113.7",
+  "x-forwarded-proto": "https",
+  "Content-Type": "application/json",
+};
+
+test("metrics open for a gateway-signed visitor without any visitor bearer", async () => {
+  const portal = makePortal();
+  const { server, base } = await startApp({
+    portal,
+    publicDir: path.join(tmpdir(), "sales-dashboard-missing"),
+    trustedProxy: true,
+  });
+  try {
+    const res = await fetch(`${base}/api/metrics`, {
+      method: "POST",
+      headers: GATEWAY_HEADERS,
+      body: JSON.stringify({ categoryId: "1", from: "2026-11-01", to: "2026-11-30" }),
+    });
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.ok, true);
+    assert.equal(body.meta.userId, "946");
+    assert.equal(portal.calls.some((call) => call.pathname === "/me"), false, "no /me without a bearer");
+
+    const aggregate = portal.calls.find((call) => call.pathname === "/deals/aggregate");
+    assert.ok(aggregate, "aggregate must be requested");
+    assert.equal(aggregate.options.keyOnly, true);
+    assert.equal(aggregate.options.bearer ?? "", "");
+    assert.equal(aggregate.options.body.filter.assignedById, "946");
+  } finally {
+    server.close();
+  }
+});
+
+test("a gateway id without a trusted proxy stays a stranger", async () => {
+  const portal = makePortal();
+  const { server, base } = await startApp({
+    portal,
+    publicDir: path.join(tmpdir(), "sales-dashboard-missing"),
+  });
+  try {
+    const res = await fetch(`${base}/api/metrics`, {
+      method: "POST",
+      headers: GATEWAY_HEADERS,
+      body: JSON.stringify({ categoryId: "1", from: "2026-11-01", to: "2026-11-30" }),
+    });
+    assert.equal(res.status, 401);
+    assert.equal(portal.calls.length, 0, "neither the markers nor the id open a read");
+  } finally {
+    server.close();
+  }
+});
+
+test("the gateway session is named, and its internals stay on the server", async () => {
+  const portal = makePortal();
+  const { server, base } = await startApp({
+    portal,
+    publicDir: path.join(tmpdir(), "sales-dashboard-missing"),
+    trustedProxy: true,
+  });
+  try {
+    const res = await fetch(`${base}/api/session`, { headers: GATEWAY_HEADERS });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.deepEqual(body.data, { userId: "946", name: "Иван Петров" });
+    assert.doesNotMatch(JSON.stringify(body), /fingerprint|source/);
   } finally {
     server.close();
   }

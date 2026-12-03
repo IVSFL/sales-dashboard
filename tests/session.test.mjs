@@ -28,6 +28,8 @@ test("the employee comes from currentUser.bitrixUserId", async () => {
   assert.equal(session.userId, "946");
   assert.equal(session.name, "Иван Петров");
   assert.equal(session.source, "me");
+  assert.match(session.fingerprint, /^[0-9a-f]{16}$/);
+  assert.doesNotMatch(JSON.stringify(session), /vibe_session_abc/);
   assert.equal(portal.calls.length, 1);
   assert.equal(portal.calls[0].path, "/me");
   assert.equal(portal.calls[0].options.bearer, "vibe_session_abc");
@@ -92,56 +94,90 @@ test("a headers object carries the trusted session", async () => {
   assert.equal(portal.calls[0].options.bearer, "vibe_session_x");
 });
 
-test("the injected user id identifies the employee without a portal call", async () => {
+// The Gateway injects X-Vibe-User-Id into every proxied request, but it is a display hint
+// only: authority comes from a confirmed session alone (Bearer + GET /me). This is the
+// access-control rule the reviewer asked for — an injected id must never authorise a read.
+test("an injected id alone is refused: it carries no confirmed session", async () => {
   const portal = fakePortal(() => ({ data: {} }));
   const resolver = createSessionResolver({ portal });
-  const session = await resolver.resolve({
-    "x-vibe-user-id": "17",
-    "x-vibe-user-name-encoded": "%D0%98%D0%B2%D0%B0%D0%BD%20%D0%9F%D0%B5%D1%82%D1%80%D0%BE%D0%B2",
-  });
-  assert.equal(session.userId, "17");
-  assert.equal(session.name, "Иван Петров");
-  assert.equal(session.source, "gateway");
-  assert.equal(portal.calls.length, 0);
-});
-
-test("a non-numeric injected id is not treated as an employee", async () => {
-  const portal = fakePortal(() => ({ data: {} }));
-  const { log, lines } = fakeLog();
-  const resolver = createSessionResolver({ portal, log });
   await assert.rejects(
-    () => resolver.resolve({ "x-vibe-user-id": "net_123" }),
+    () =>
+      resolver.resolve({
+        "x-vibe-user-id": "17",
+        "x-vibe-user-name-encoded": "%D0%98%D0%B2%D0%B0%D0%BD",
+      }),
     (error) => error.kind === "session_missing" && error.status === 401,
   );
   assert.equal(portal.calls.length, 0);
-  assert.equal(lines.length, 1);
 });
 
-test("a refusing /me falls back to the injected id and says so in the log", async () => {
+test("a refusing /me is not papered over by the injected id", async () => {
   const portal = fakePortal(() => {
-    throw Object.assign(new Error("portal down"), { kind: "unauthorized", status: 401 });
+    throw Object.assign(new Error("portal down"), { kind: "denied", status: 403 });
   });
   const { log, lines } = fakeLog();
   const resolver = createSessionResolver({ portal, log });
-  const session = await resolver.resolve({
-    "x-vibe-authorization": "Bearer vibe_session_down",
-    "x-vibe-user-id": "23",
-  });
-  assert.equal(session.userId, "23");
+  await assert.rejects(
+    () =>
+      resolver.resolve({
+        "x-vibe-authorization": "Bearer vibe_session_down",
+        "x-vibe-user-id": "23",
+      }),
+    (error) => error.kind === "denied" && error.status === 403,
+  );
   assert.equal(portal.calls.length, 1);
   assert.match(lines.join("\n"), /me_failed/);
 });
 
-test("an empty currentUser falls back to the injected id", async () => {
+test("an empty currentUser is refused even when an id is injected", async () => {
   const portal = fakePortal(() => ({ data: { currentUser: null } }));
   const { log, lines } = fakeLog();
   const resolver = createSessionResolver({ portal, log });
-  const session = await resolver.resolve({
-    "x-vibe-authorization": "Bearer vibe_session_null",
-    "x-vibe-user-id": "8",
-  });
-  assert.equal(session.userId, "8");
+  await assert.rejects(
+    () =>
+      resolver.resolve({
+        "x-vibe-authorization": "Bearer vibe_session_null",
+        "x-vibe-user-id": "8",
+      }),
+    (error) => error.kind === "session_unknown" && error.status === 401,
+  );
   assert.match(lines.join("\n"), /me_without_currentUser/);
+});
+
+test("the injected id never overwrites the confirmed id, and the mismatch is logged", async () => {
+  const portal = fakePortal(() => ({
+    data: { currentUser: { bitrixUserId: "946", name: "Иван", lastName: "Петров" } },
+  }));
+  const { log, lines } = fakeLog();
+  const resolver = createSessionResolver({ portal, log });
+  const session = await resolver.resolve({
+    "x-vibe-authorization": "Bearer vibe_session_mismatch",
+    "x-vibe-user-id": "17",
+  });
+  assert.equal(session.userId, "946");
+  assert.equal(session.source, "me");
+  assert.match(lines.join("\n"), /id_mismatch/);
+});
+
+test("the injected name only decorates the confirmed id", async () => {
+  const portal = fakePortal(() => ({ data: { currentUser: { bitrixUserId: "946" } } }));
+  const resolver = createSessionResolver({ portal });
+  const session = await resolver.resolve({
+    "x-vibe-authorization": "Bearer vibe_session_name",
+    "x-vibe-user-id": "17",
+    "x-vibe-user-name-encoded": "%D0%98%D0%B2%D0%B0%D0%BD%20%D0%9F%D0%B5%D1%82%D1%80%D0%BE%D0%B2",
+  });
+  assert.equal(session.userId, "946");
+  assert.equal(session.name, "Иван Петров");
+});
+
+test("a re-login gets a fresh identity, never the previous session's cache", async () => {
+  const portal = fakePortal(() => ({ data: { currentUser: { bitrixUserId: "12" } } }));
+  const resolver = createSessionResolver({ portal });
+  const first = await resolver.resolve("Bearer vibe_session_first");
+  const second = await resolver.resolve("Bearer vibe_session_second");
+  assert.equal(portal.calls.length, 2);
+  assert.notEqual(first.fingerprint, second.fingerprint);
 });
 
 test("the unresolved identity log names headers but never their values", async () => {
@@ -160,12 +196,4 @@ test("the unresolved identity log names headers but never their values", async (
   const text = lines.join("\n");
   assert.match(text, /headers: cookie, accept/);
   assert.doesNotMatch(text, /SECRET-COOKIE-VALUE/);
-});
-
-test("identity from the injected id is cached too", async () => {
-  const portal = fakePortal(() => ({ data: {} }));
-  const resolver = createSessionResolver({ portal });
-  await resolver.resolve({ "x-vibe-user-id": "5" });
-  await resolver.resolve({ "x-vibe-user-id": "5" });
-  assert.equal(portal.calls.length, 0);
 });

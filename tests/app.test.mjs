@@ -199,7 +199,9 @@ test("an unknown deal sort is rejected instead of silently defaulting", async ()
     const body = await res.json();
     assert.equal(res.status, 400);
     assert.equal(body.ok, false);
-    assert.equal(portal.calls.length, 0);
+    // The employee is confirmed first, and nothing reaches the CRM after that.
+    assert.equal(portal.calls.filter((call) => call.pathname === "/me").length, 1);
+    assert.equal(portal.calls.filter((call) => call.pathname === "/deals/search").length, 0);
   } finally {
     server.close();
   }
@@ -271,19 +273,77 @@ test("the embedded context is written to the server log", async () => {
   }
 });
 
-// A visitor identified by the injected Gateway id must reach the data, not the gate.
-test("the injected Gateway id opens the dashboard without /me", async () => {
+// Access control the reviewer asked for: X-Vibe-User-Id is injected by the Gateway but is
+// not a credential. Without a confirmed session (Bearer + /me) no CRM route reads anything.
+const CRM_ROUTES = [
+  ["GET", "/api/session", null],
+  ["GET", "/api/funnels", null],
+  ["GET", "/api/statuses?categoryId=1", null],
+  ["POST", "/api/metrics", { categoryId: "1", from: "2026-11-01", to: "2026-11-30" }],
+  ["POST", "/api/deals", { categoryId: "1", limit: 20, sort: "createdAt" }],
+];
+
+for (const [method, route, payload] of CRM_ROUTES) {
+  test(`${method} ${route} refuses an injected id without a confirmed session`, async () => {
+    const portal = makePortal();
+    const { server, base } = await startApp({
+      portal,
+      publicDir: path.join(tmpdir(), "sales-dashboard-missing"),
+    });
+    try {
+      const res = await fetch(`${base}${route}`, {
+        method,
+        headers: { "x-vibe-user-id": "946", "Content-Type": "application/json" },
+        ...(payload ? { body: JSON.stringify(payload) } : {}),
+      });
+      const body = await res.json();
+      assert.equal(res.status, 401);
+      assert.equal(body.ok, false);
+      assert.equal(body.kind, "session_missing");
+      assert.equal(portal.calls.length, 0, "no portal read before the session is confirmed");
+    } finally {
+      server.close();
+    }
+  });
+}
+
+test("the session route answers with the employee, without session internals", async () => {
   const portal = makePortal();
-  const publicDir = await mkdtemp(path.join(tmpdir(), "sales-dashboard-gateway-"));
-  await writeFile(path.join(publicDir, "index.html"), "<!doctype html><title>ok</title>");
-  const { server, base } = await startApp({ portal, publicDir, log: () => {} });
+  const { server, base } = await startApp({
+    portal,
+    publicDir: path.join(tmpdir(), "sales-dashboard-missing"),
+  });
   try {
-    const res = await fetch(`${base}/api/session`, { headers: { "x-vibe-user-id": "946" } });
+    const res = await fetch(`${base}/api/session`, { headers: AUTH });
     assert.equal(res.status, 200);
     const body = await res.json();
-    assert.equal(body.data.userId, "946");
-    assert.equal(body.data.source, "gateway");
-    assert.equal(portal.calls.filter((call) => call.pathname === "/me").length, 0);
+    assert.deepEqual(body.data, { userId: "946", name: "Иван Петров" });
+    assert.doesNotMatch(JSON.stringify(body), /vibe_session_test/);
+  } finally {
+    server.close();
+  }
+});
+
+// The cache and the single-flight map are keyed by the session, not only by the employee:
+// a second sign-in of the same person must not inherit the first session's in-flight read.
+test("two sessions of one employee do not share a cached build", async () => {
+  const portal = makePortal();
+  const { server, base } = await startApp({
+    portal,
+    publicDir: path.join(tmpdir(), "sales-dashboard-missing"),
+  });
+  const body = JSON.stringify({ categoryId: "1", from: "2026-11-01", to: "2026-11-30" });
+  try {
+    for (const token of ["vibe_session_one", "vibe_session_two"]) {
+      const res = await fetch(`${base}/api/metrics`, {
+        method: "POST",
+        headers: { "X-Vibe-Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
+        body,
+      });
+      assert.equal(res.status, 200);
+    }
+    const aggregates = portal.calls.filter((call) => call.pathname === "/deals/aggregate");
+    assert.equal(aggregates.length, 2, "each confirmed session builds its own snapshot");
   } finally {
     server.close();
   }

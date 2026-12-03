@@ -62,9 +62,9 @@ Vibe API → Битрикс24 (права сотрудника)
 ## Диаграмма
 
 Сводку рисует Chart.js 4.6.2 (MIT). Библиотека лежит в репозитории —
-`public/vendor/chart.umd.min.js` (212 619 байт), лицензия рядом, отдаёт их
+`public/vendor/chart.umd.min.js` (212 633 байта), лицензия рядом, отдаёт их
 собственный сервер. Контрольная сумма
-`SHA-256 3f288f4f26882c26b58931fb586a9b4f30370b5de38d69dc005b0bd05b08e113`
+`SHA-256 c17e0657397f1c6d8b6ed5dc73f386966a6d3e15b9548a83b9064123f710498f`
 сверяется `certutil -hashfile public\vendor\chart.umd.min.js SHA256` или
 `shasum -a 256 public/vendor/chart.umd.min.js`.
 
